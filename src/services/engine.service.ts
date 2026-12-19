@@ -1,5 +1,11 @@
 import OpenAI from "openai";
-import { ExecuteWorkflowInput, AgentConfig, WorkflowPlanSchema, WorkflowPlan } from "../contracts/workflow.dto";
+import {
+  ExecuteWorkflowInput,
+  AgentConfig,
+  HistoryMessage,
+  WorkflowPlanSchema,
+  WorkflowPlan
+} from "../contracts/workflow.dto";
 import { isBaseUrlAllowed } from "../config/runtime-config";
 
 export interface StreamChunk {
@@ -16,23 +22,42 @@ export interface StreamChunk {
   };
 }
 
+export interface EngineRunOptions {
+  signal?: AbortSignal;
+}
+
+export type LLMClientFactory = (agent: AgentConfig, role: "router" | "agent") => OpenAI;
+
+export interface EngineServiceOptions {
+  clientFactory?: LLMClientFactory;
+}
+
 export class EngineService {
+  private readonly clientFactory?: LLMClientFactory;
+
+  constructor(options?: EngineServiceOptions) {
+    this.clientFactory = options?.clientFactory;
+  }
+
   /**
    * Main entry point to run the stateless multi-LLM agent orchestrator workflow.
    */
-  public async run(input: ExecuteWorkflowInput): Promise<string> {
-    const { selectedAgent, agentClient, injectedAgentPrompt } =
-      await this.prepareAgentExecution(input);
+  public async run(input: ExecuteWorkflowInput, options?: EngineRunOptions): Promise<string> {
+    const history = input.history ?? [];
+    const signal = options?.signal;
 
-    // Call the selected agent LLM with the user's inputText and return the response
-    const agentResponse = await agentClient.chat.completions.create({
-      model: selectedAgent.model,
-      temperature: selectedAgent.temperature,
-      messages: [
-        { role: "system", content: injectedAgentPrompt },
-        { role: "user", content: input.inputText }
-      ]
-    });
+    const { selectedAgent, agentClient, injectedAgentPrompt } =
+      await this.prepareAgentExecution(input, signal);
+
+    // Call the selected agent LLM with history + current user inputText
+    const agentResponse = await agentClient.chat.completions.create(
+      {
+        model: selectedAgent.model,
+        ...this.buildOptionalCompletionParams(selectedAgent),
+        messages: this.buildMessages(injectedAgentPrompt, history, input.inputText)
+      },
+      this.buildRequestOptions(signal)
+    );
 
     const firstResult = agentResponse.choices[0]?.message?.content;
     if (firstResult === null || firstResult === undefined) {
@@ -42,7 +67,7 @@ export class EngineService {
     if (selectedAgent.isCoordinator) {
       const plan = this.parseWorkflowPlan(firstResult);
       if (plan) {
-        return this.executeWorkflowPlan(input, plan);
+        return this.executeWorkflowPlan(input, plan, signal);
       }
     }
 
@@ -53,10 +78,18 @@ export class EngineService {
    * Run the workflow and stream response chunks back via SSE (Server-Sent Events) formatted payloads.
    */
   public async *runStream(
-    input: ExecuteWorkflowInput
+    input: ExecuteWorkflowInput,
+    options?: EngineRunOptions
   ): AsyncGenerator<StreamChunk, void, unknown> {
+    const history = input.history ?? [];
+    const signal = options?.signal;
+
     const { selectedAgent, agentClient, injectedAgentPrompt, routingDecision } =
-      await this.prepareAgentExecution(input);
+      await this.prepareAgentExecution(input, signal);
+
+    if (signal?.aborted) {
+      return;
+    }
 
     // Yield initial status detailing which agent was selected
     yield {
@@ -69,14 +102,14 @@ export class EngineService {
 
     if (selectedAgent.isCoordinator) {
       // Fetch the plan synchronously from the coordinator to parse it
-      const agentResponse = await agentClient.chat.completions.create({
-        model: selectedAgent.model,
-        temperature: selectedAgent.temperature,
-        messages: [
-          { role: "system", content: injectedAgentPrompt },
-          { role: "user", content: input.inputText }
-        ]
-      });
+      const agentResponse = await agentClient.chat.completions.create(
+        {
+          model: selectedAgent.model,
+          ...this.buildOptionalCompletionParams(selectedAgent),
+          messages: this.buildMessages(injectedAgentPrompt, history, input.inputText)
+        },
+        this.buildRequestOptions(signal)
+      );
 
       const firstResult = agentResponse.choices[0]?.message?.content;
       if (firstResult === null || firstResult === undefined) {
@@ -94,10 +127,14 @@ export class EngineService {
       }
 
       // Execute steps in the plan
-      let currentContext = { ...input.context };
+      const currentContext = { ...input.context };
       let lastOutput = input.inputText;
 
       for (let i = 0; i < plan.steps.length; i++) {
+        if (signal?.aborted) {
+          return;
+        }
+
         const step = plan.steps[i];
         const stepAgent = input.agentsConfig.find(
           a => a.name.trim().toLowerCase() === step.agent.trim().toLowerCase()
@@ -128,20 +165,24 @@ export class EngineService {
 
         const stepInjectedPrompt = this.injectVariables(stepAgent.systemPrompt, stepContext);
         const stepAgentClient = this.initializeAgentClient(stepAgent, "agent");
+        const stepMessages = this.buildMessages(stepInjectedPrompt, history, input.inputText);
 
         if (isLastStep) {
           // Stream the final agent's response in real-time
-          const stream = await stepAgentClient.chat.completions.create({
-            model: stepAgent.model,
-            temperature: stepAgent.temperature,
-            messages: [
-              { role: "system", content: stepInjectedPrompt },
-              { role: "user", content: lastOutput }
-            ],
-            stream: true
-          });
+          const stream = await stepAgentClient.chat.completions.create(
+            {
+              model: stepAgent.model,
+              ...this.buildOptionalCompletionParams(stepAgent),
+              messages: stepMessages,
+              stream: true
+            },
+            this.buildRequestOptions(signal)
+          );
 
           for await (const chunk of stream) {
+            if (signal?.aborted) {
+              return;
+            }
             const text = chunk.choices[0]?.delta?.content || "";
             if (text) {
               yield {
@@ -152,14 +193,14 @@ export class EngineService {
           }
         } else {
           // Synchronous execution for intermediate steps
-          const stepResponse = await stepAgentClient.chat.completions.create({
-            model: stepAgent.model,
-            temperature: stepAgent.temperature,
-            messages: [
-              { role: "system", content: stepInjectedPrompt },
-              { role: "user", content: lastOutput }
-            ]
-          });
+          const stepResponse = await stepAgentClient.chat.completions.create(
+            {
+              model: stepAgent.model,
+              ...this.buildOptionalCompletionParams(stepAgent),
+              messages: stepMessages
+            },
+            this.buildRequestOptions(signal)
+          );
 
           const stepOutput = stepResponse.choices[0]?.message?.content;
           if (stepOutput === null || stepOutput === undefined) {
@@ -183,17 +224,20 @@ export class EngineService {
       }
     } else {
       // Normal non-coordinator agent: stream the response immediately in real-time
-      const stream = await agentClient.chat.completions.create({
-        model: selectedAgent.model,
-        temperature: selectedAgent.temperature,
-        messages: [
-          { role: "system", content: injectedAgentPrompt },
-          { role: "user", content: input.inputText }
-        ],
-        stream: true
-      });
+      const stream = await agentClient.chat.completions.create(
+        {
+          model: selectedAgent.model,
+          ...this.buildOptionalCompletionParams(selectedAgent),
+          messages: this.buildMessages(injectedAgentPrompt, history, input.inputText),
+          stream: true
+        },
+        this.buildRequestOptions(signal)
+      );
 
       for await (const chunk of stream) {
+        if (signal?.aborted) {
+          return;
+        }
         const text = chunk.choices[0]?.delta?.content || "";
         if (text) {
           yield {
@@ -210,12 +254,18 @@ export class EngineService {
    */
   private async executeWorkflowPlan(
     input: ExecuteWorkflowInput,
-    plan: WorkflowPlan
+    plan: WorkflowPlan,
+    signal?: AbortSignal
   ): Promise<string> {
-    let currentContext = { ...input.context };
+    const history = input.history ?? [];
+    const currentContext = { ...input.context };
     let lastOutput = input.inputText;
 
     for (let i = 0; i < plan.steps.length; i++) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("Workflow execution aborted");
+      }
+
       const step = plan.steps[i];
       const stepAgent = input.agentsConfig.find(
         a => a.name.trim().toLowerCase() === step.agent.trim().toLowerCase()
@@ -234,14 +284,14 @@ export class EngineService {
       const stepInjectedPrompt = this.injectVariables(stepAgent.systemPrompt, stepContext);
       const stepAgentClient = this.initializeAgentClient(stepAgent, "agent");
 
-      const stepResponse = await stepAgentClient.chat.completions.create({
-        model: stepAgent.model,
-        temperature: stepAgent.temperature,
-        messages: [
-          { role: "system", content: stepInjectedPrompt },
-          { role: "user", content: lastOutput }
-        ]
-      });
+      const stepResponse = await stepAgentClient.chat.completions.create(
+        {
+          model: stepAgent.model,
+          ...this.buildOptionalCompletionParams(stepAgent),
+          messages: this.buildMessages(stepInjectedPrompt, history, input.inputText)
+        },
+        this.buildRequestOptions(signal)
+      );
 
       const stepOutput = stepResponse.choices[0]?.message?.content;
       if (stepOutput === null || stepOutput === undefined) {
@@ -272,7 +322,10 @@ export class EngineService {
   /**
    * Executes the common dry orchestrator preparation steps (routing, variables injection, client config).
    */
-  private async prepareAgentExecution(input: ExecuteWorkflowInput): Promise<{
+  private async prepareAgentExecution(
+    input: ExecuteWorkflowInput,
+    signal?: AbortSignal
+  ): Promise<{
     selectedAgent: AgentConfig;
     agentClient: OpenAI;
     injectedAgentPrompt: string;
@@ -293,13 +346,19 @@ export class EngineService {
     // C. Instantiate the LLM client for the router
     const routerClient = this.initializeAgentClient(input.routerConfig, "router");
 
-    // D. Call the LLM for the ROUTER and parse its decision
+    // D. Select the recent history window for the router and parse its decision
+    const history = input.history ?? [];
+    const routerHistoryWindow = input.routerHistoryWindow ?? 6;
+    const recentHistory = this.getRecentHistory(history, routerHistoryWindow);
+
     const routingDecision = await this.createRoutingDecision(
       routerClient,
       input.routerConfig,
       injectedRouterPrompt,
       input.inputText,
-      agentNames
+      recentHistory,
+      agentNames,
+      signal
     );
 
     // E. Find the matching agent
@@ -334,6 +393,81 @@ export class EngineService {
   }
 
   /**
+   * Builds native LLM messages array: [system, ...history, { role: "user", content: userContent }].
+   */
+  private buildMessages(
+    systemPrompt: string,
+    history: HistoryMessage[],
+    userContent: string
+  ): OpenAI.Chat.Completions.ChatCompletionMessageParam[] {
+    return [
+      { role: "system", content: systemPrompt },
+      ...history.map(message => ({
+        role: message.role,
+        content: message.content
+      })),
+      { role: "user", content: userContent }
+    ];
+  }
+
+  /**
+   * Returns the last `windowSize` messages from history without mutating the source array.
+   */
+  private getRecentHistory(history: HistoryMessage[], windowSize: number): HistoryMessage[] {
+    if (windowSize <= 0 || history.length === 0) {
+      return [];
+    }
+    return history.slice(-windowSize);
+  }
+
+  /**
+   * Builds optional completion parameters, strictly omitting keys whose values are undefined.
+   */
+  private buildOptionalCompletionParams(
+    agent: AgentConfig
+  ): {
+    temperature?: number;
+    max_tokens?: number;
+    max_completion_tokens?: number;
+  } {
+    const params: {
+      temperature?: number;
+      max_tokens?: number;
+      max_completion_tokens?: number;
+    } = {};
+
+    if (agent.temperature !== undefined) {
+      params.temperature = agent.temperature;
+    }
+
+    if (agent.maxTokens !== undefined) {
+      if (this.usesMaxCompletionTokens(agent)) {
+        params.max_completion_tokens = agent.maxTokens;
+      } else {
+        params.max_tokens = agent.maxTokens;
+      }
+    }
+
+    return params;
+  }
+
+  /**
+   * OpenAI reasoning / GPT-5 models require `max_completion_tokens` instead of `max_tokens`.
+   */
+  private usesMaxCompletionTokens(agent: AgentConfig): boolean {
+    if (agent.provider !== "openai") {
+      return false;
+    }
+
+    const normalizedModel = agent.model.trim().toLowerCase();
+    return /^(o1|o3|o4|gpt-5)($|-)/.test(normalizedModel);
+  }
+
+  private buildRequestOptions(signal?: AbortSignal): OpenAI.RequestOptions | undefined {
+    return signal ? { signal } : undefined;
+  }
+
+  /**
    * Replaces templates of the form {{variable}} with their value from the provided variables context.
    */
   private injectVariables(template: string, variables: Record<string, any>): string {
@@ -351,50 +485,57 @@ export class EngineService {
     router: AgentConfig,
     systemPrompt: string,
     inputText: string,
-    agentNames: string[]
+    recentHistory: HistoryMessage[],
+    agentNames: string[],
+    signal?: AbortSignal
   ): Promise<{ targetAgent: string; summary: string }> {
     let lastError: Error | undefined;
 
     // Only attempt structured output for OpenAI (official endpoint) to avoid useless latency on 400 errors from other providers.
     const useStructuredOutput = router.provider === "openai" && !router.baseUrl;
+    const optionalParams = this.buildOptionalCompletionParams(router);
+    const requestOptions = this.buildRequestOptions(signal);
 
     if (useStructuredOutput) {
       try {
-        const structuredResponse = await client.chat.completions.create({
-          model: router.model,
-          temperature: router.temperature,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: inputText }
-          ],
-          response_format: {
-            type: "json_schema",
-            json_schema: {
-              name: "routing_decision",
-              strict: true,
-              schema: {
-                type: "object",
-                properties: {
-                  targetAgent: {
-                    type: "string",
-                    enum: agentNames
+        const structuredResponse = await client.chat.completions.create(
+          {
+            model: router.model,
+            ...optionalParams,
+            messages: this.buildMessages(systemPrompt, recentHistory, inputText),
+            response_format: {
+              type: "json_schema",
+              json_schema: {
+                name: "routing_decision",
+                strict: true,
+                schema: {
+                  type: "object",
+                  properties: {
+                    targetAgent: {
+                      type: "string",
+                      enum: agentNames
+                    },
+                    summary: {
+                      type: "string"
+                    }
                   },
-                  summary: {
-                    type: "string"
-                  }
-                },
-                required: ["targetAgent", "summary"],
-                additionalProperties: false
+                  required: ["targetAgent", "summary"],
+                  additionalProperties: false
+                }
               }
             }
-          }
-        });
+          },
+          requestOptions
+        );
 
         const content = structuredResponse.choices[0]?.message?.content;
         if (content) {
           return this.parseRoutingDecision(content, agentNames);
         }
       } catch (error: unknown) {
+        if (signal?.aborted) {
+          throw error;
+        }
         lastError = error instanceof Error ? error : new Error("Structured routing call failed");
       }
     }
@@ -408,14 +549,14 @@ export class EngineService {
     ].join("\n");
 
     try {
-      const fallbackResponse = await client.chat.completions.create({
-        model: router.model,
-        temperature: router.temperature,
-        messages: [
-          { role: "system", content: fallbackSystemPrompt },
-          { role: "user", content: inputText }
-        ]
-      });
+      const fallbackResponse = await client.chat.completions.create(
+        {
+          model: router.model,
+          ...optionalParams,
+          messages: this.buildMessages(fallbackSystemPrompt, recentHistory, inputText)
+        },
+        requestOptions
+      );
 
       const fallbackContent = fallbackResponse.choices[0]?.message?.content;
       if (!fallbackContent) {
@@ -424,6 +565,10 @@ export class EngineService {
 
       return this.parseRoutingDecision(fallbackContent, agentNames);
     } catch (error: unknown) {
+      if (signal?.aborted) {
+        throw error;
+      }
+
       const fallbackError = error instanceof Error
         ? error
         : new Error("Fallback routing call failed");
@@ -495,6 +640,10 @@ export class EngineService {
    * Initializes the client based on the provider config.
    */
   private initializeAgentClient(agent: AgentConfig, role: "router" | "agent"): OpenAI {
+    if (this.clientFactory) {
+      return this.clientFactory(agent, role);
+    }
+
     const resolvedBaseUrl = this.resolveBaseUrl(agent, role);
 
     switch (agent.provider) {

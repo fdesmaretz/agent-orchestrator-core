@@ -3,11 +3,15 @@ import { ExecuteWorkflowSchema } from "../contracts/workflow.dto";
 import { getConfiguredApiToken, isProduction } from "../config/runtime-config";
 import { EngineService } from "../services/engine.service";
 
+export interface OrchestratorRouteOptions extends FastifyPluginOptions {
+  engineService?: EngineService;
+}
+
 export async function orchestratorRoutes(
   fastify: FastifyInstance,
-  options: FastifyPluginOptions
+  options: OrchestratorRouteOptions
 ) {
-  const engineService = new EngineService();
+  const engineService = options.engineService ?? new EngineService();
 
   const authenticate = async (request: FastifyRequest, reply: FastifyReply) => {
     const expectedToken = getConfiguredApiToken();
@@ -40,7 +44,7 @@ export async function orchestratorRoutes(
   // POST /api/v1/execute -> validates and executes workflow
   fastify.post("/api/v1/execute", { preHandler: authenticate }, async (request, reply) => {
     const parseResult = ExecuteWorkflowSchema.safeParse(request.body);
-    
+
     if (!parseResult.success) {
       return reply.status(400).send({
         error: "Bad Request",
@@ -49,10 +53,27 @@ export async function orchestratorRoutes(
       });
     }
 
+    const abortController = new AbortController();
+    const handleClientDisconnect = () => {
+      if (!reply.raw.writableEnded && !abortController.signal.aborted) {
+        abortController.abort();
+      }
+    };
+
+    reply.raw.on("close", handleClientDisconnect);
+    request.raw.on("aborted", handleClientDisconnect);
+
     try {
-      const result = await engineService.run(parseResult.data);
+      const result = await engineService.run(parseResult.data, {
+        signal: abortController.signal
+      });
       return { outputText: result };
     } catch (error: unknown) {
+      if (abortController.signal.aborted) {
+        fastify.log.info("Client disconnected; aborted workflow execution");
+        return;
+      }
+
       fastify.log.error(error);
       const message = error instanceof Error
         ? error.message
@@ -63,6 +84,9 @@ export async function orchestratorRoutes(
         message: "Workflow execution failed",
         ...(isProduction() ? {} : { details: message })
       });
+    } finally {
+      reply.raw.off("close", handleClientDisconnect);
+      request.raw.off("aborted", handleClientDisconnect);
     }
   });
 
@@ -78,11 +102,29 @@ export async function orchestratorRoutes(
       });
     }
 
-    try {
-      const generator = engineService.runStream(parseResult.data);
+    const abortController = new AbortController();
+    const handleClientDisconnect = () => {
+      if (!reply.raw.writableEnded && !abortController.signal.aborted) {
+        abortController.abort();
+      }
+    };
 
+    reply.raw.on("close", handleClientDisconnect);
+    request.raw.on("aborted", handleClientDisconnect);
+
+    const generator = engineService.runStream(parseResult.data, {
+      signal: abortController.signal
+    });
+    let hijacked = false;
+
+    try {
       // Verify that the initial routing step runs successfully before writing headers
       const firstResult = await generator.next();
+
+      if (abortController.signal.aborted) {
+        fastify.log.info("Client disconnected before SSE stream started");
+        return;
+      }
 
       if (firstResult.done) {
         return reply.status(500).send({
@@ -91,7 +133,10 @@ export async function orchestratorRoutes(
         });
       }
 
-      // If preparation succeeded, write Server-Sent Events (SSE) headers
+      // If preparation succeeded, take over raw response and write SSE headers
+      reply.hijack();
+      hijacked = true;
+
       reply.raw.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
@@ -105,17 +150,27 @@ export async function orchestratorRoutes(
 
       // Write subsequent token chunks
       for await (const chunk of generator) {
+        if (abortController.signal.aborted || reply.raw.destroyed) {
+          break;
+        }
         reply.raw.write(`event: ${chunk.event}\ndata: ${JSON.stringify(chunk.data)}\n\n`);
       }
 
-      reply.raw.write("event: done\ndata: [DONE]\n\n");
+      if (!abortController.signal.aborted && !reply.raw.destroyed && !reply.raw.writableEnded) {
+        reply.raw.write("event: done\ndata: [DONE]\n\n");
+      }
     } catch (error: unknown) {
+      if (abortController.signal.aborted) {
+        fastify.log.info("Client disconnected; aborted SSE stream");
+        return;
+      }
+
       fastify.log.error(error);
       const message = error instanceof Error
         ? error.message
         : "An error occurred during workflow stream execution";
 
-      if (!reply.raw.headersSent) {
+      if (!hijacked && !reply.raw.headersSent) {
         return reply.status(500).send({
           error: "Internal Server Error",
           message: "Workflow stream execution failed",
@@ -123,9 +178,22 @@ export async function orchestratorRoutes(
         });
       }
 
-      reply.raw.write(`event: error\ndata: ${JSON.stringify({ message })}\n\n`);
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        reply.raw.write(`event: error\ndata: ${JSON.stringify({ message })}\n\n`);
+      }
     } finally {
-      reply.raw.end();
+      reply.raw.off("close", handleClientDisconnect);
+      request.raw.off("aborted", handleClientDisconnect);
+
+      try {
+        await generator.return();
+      } catch {
+        // Ignore cleanup errors when stream was aborted
+      }
+
+      if (hijacked && !reply.raw.writableEnded) {
+        reply.raw.end();
+      }
     }
   });
 }

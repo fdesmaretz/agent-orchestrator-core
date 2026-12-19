@@ -63,6 +63,7 @@ graph TD
 
 Each call to `POST /api/v1/execute` (or `/api/v1/execute/stream`) contains:
 - the user's input text;
+- an optional conversation history (`history`) and router continuity window (`routerHistoryWindow`);
 - a context object injected into the prompts;
 - the router's configuration;
 - the list of available agents.
@@ -70,14 +71,13 @@ Each call to `POST /api/v1/execute` (or `/api/v1/execute/stream`) contains:
 Execution flow:
 1. The payload is validated.
 2. The `{{variable}}` templates in the router's system prompt are replaced with values from the `context`.
-3. The router selects an agent and generates a short summary.
+3. The router receives its system prompt, the last `routerHistoryWindow` messages (default `6`) from `history`, and `inputText`, then selects an agent and generates a short summary.
 4. **If the selected agent is a simple agent**:
    - The variable `{{router_summary}}` is injected into its prompt.
-   - The agent responds directly to the user's message (with real-time streaming in `/stream` mode).
+   - The agent receives `[system, ...history, { role: "user", content: inputText }]` and responds directly (with real-time streaming in `/stream` mode).
 5. **If the selected agent is a coordinator agent** (`isCoordinator: true`):
-   - The coordinator produces a JSON action plan (conforming to `WorkflowPlanSchema`) listing a series of ordered steps.
-   - The orchestrator engine executes each step sequentially, calling the specified agent for each step.
-   - Context variables (`{{router_summary}}` for the step instruction and `{{parent_output}}` for the result of the previous step) are dynamically injected.
+   - The coordinator receives `[system, ...history, { role: "user", content: inputText }]` and produces a JSON action plan (conforming to `WorkflowPlanSchema`) listing a series of ordered steps.
+   - The orchestrator engine executes each step sequentially, calling the specified agent with its rendered prompt (injecting `{{router_summary}}` and `{{parent_output}}`), `history`, and `inputText`.
    - The final result of the last step is returned to the client (with real-time streaming of the final step in `/stream` mode).
 
 ## Key Features
@@ -143,6 +143,12 @@ Start the development server:
 npm start
 ```
 The service starts on `http://localhost:3000` by default.
+
+### Tests
+
+```bash
+npm test
+```
 
 ### Production Build
 
@@ -379,13 +385,18 @@ Event types returned:
    }
    ```
 
-*Note*: If an error occurs before streaming starts (e.g., routing failure or missing API key), the API returns a standard `500 Internal Server Error` JSON payload.
+*Note*: If an error occurs before streaming starts (e.g., routing failure or missing API key), the API returns a standard `500 Internal Server Error` JSON payload. Closing the client connection propagates an `AbortSignal` to the active LLM provider request to stop generation immediately.
 
 ## Payload Structure
 
 ```json
 {
   "inputText": "string",
+  "history": [
+    { "role": "user", "content": "string" },
+    { "role": "assistant", "content": "string" }
+  ],
+  "routerHistoryWindow": 6,
   "context": {},
   "routerConfig": {
     "name": "string",
@@ -394,6 +405,7 @@ Event types returned:
     "baseUrl": "https://...",
     "systemPrompt": "string",
     "temperature": 0.35,
+    "maxTokens": 1024,
     "isCoordinator": false
   },
   "agentsConfig": [
@@ -404,6 +416,7 @@ Event types returned:
       "baseUrl": "https://...",
       "systemPrompt": "string",
       "temperature": 0.35,
+      "maxTokens": 1024,
       "isCoordinator": false
     }
   ]
@@ -412,13 +425,16 @@ Event types returned:
 
 API Validation Constraints:
 - `inputText` is required.
+- `history` is optional (default `[]`, max `50` messages). Each item must have `role` strictly equal to `"user"` or `"assistant"` (`"system"` is rejected with `400`) and non-empty `content`.
+- `routerHistoryWindow` is optional (integer `0..20`, default `6`).
 - `context` must be an object.
 - `routerConfig` is required.
 - `agentsConfig` must contain at least one agent configuration.
 - Agent names must be unique.
 - `baseUrl`, if provided, must be a valid URL.
 - `baseUrl` is mandatory when `provider` is `local`.
-- `temperature` must be between `0` and `2`.
+- `temperature` is optional (`0..2`). When omitted, the `temperature` key is not sent to the provider (compatible with reasoning models such as `o1`/`o3`/`gpt-5`).
+- `maxTokens` is optional (integer `1..32768`). When omitted, no token limit key is sent to the provider; when set, `max_completion_tokens` is used for OpenAI reasoning/GPT-5 models and `max_tokens` otherwise.
 - `isCoordinator` is an optional boolean (defaulting to `false`). If enabled, the service expects the agent to return a JSON workflow plan, which it will then execute sequentially.
 
 ## Routing Behavior

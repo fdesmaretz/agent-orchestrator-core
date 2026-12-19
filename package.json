@@ -1,11 +1,12 @@
 {
   "name": "agent-orchestrator-core",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Stateless, multi-LLM agent orchestrator microservice",
   "main": "dist/server.js",
   "scripts": {
     "start": "ts-node-dev --respawn --transpile-only src/server.ts",
-    "build": "tsc"
+    "build": "tsc",
+    "test": "node -e \"require('fs').rmSync('dist-test',{recursive:true,force:true})\" && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js"
   },
   "dependencies": {
     "fastify": "^4.28.1",

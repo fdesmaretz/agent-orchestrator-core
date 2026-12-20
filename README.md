@@ -406,6 +406,7 @@ Event types returned:
     "systemPrompt": "string",
     "temperature": 0.35,
     "maxTokens": 1024,
+    "responseFormat": "text | json_object",
     "isCoordinator": false
   },
   "agentsConfig": [
@@ -417,6 +418,7 @@ Event types returned:
       "systemPrompt": "string",
       "temperature": 0.35,
       "maxTokens": 1024,
+      "responseFormat": "text | json_object",
       "isCoordinator": false
     }
   ]
@@ -435,6 +437,7 @@ API Validation Constraints:
 - `baseUrl` is mandatory when `provider` is `local`.
 - `temperature` is optional (`0..2`). When omitted, the `temperature` key is not sent to the provider (compatible with reasoning models such as `o1`/`o3`/`gpt-5`).
 - `maxTokens` is optional (integer `1..32768`). When omitted, no token limit key is sent to the provider; when set, `max_completion_tokens` is used for OpenAI reasoning/GPT-5 models and `max_tokens` otherwise.
+- `responseFormat` is optional (`"text"` or `"json_object"`). When set to `"json_object"`, `response_format: { type: "json_object" }` is forwarded to the provider; when `"text"` or omitted, `response_format` is omitted.
 - `isCoordinator` is an optional boolean (defaulting to `false`). If enabled, the service expects the agent to return a JSON workflow plan, which it will then execute sequentially.
 
 ## Routing Behavior

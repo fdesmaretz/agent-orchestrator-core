@@ -13,6 +13,7 @@ export const AgentConfigSchema = z.object({
   systemPrompt: z.string().min(1, "System prompt is required"),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().min(1).max(32768).optional(),
+  responseFormat: z.enum(["text", "json_object"]).optional(),
   isCoordinator: z.boolean().optional().default(false)
 }).superRefine((config, ctx) => {
   if (config.provider === "local" && !config.baseUrl) {

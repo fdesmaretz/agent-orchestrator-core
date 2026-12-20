@@ -32,6 +32,37 @@ export interface EngineServiceOptions {
   clientFactory?: LLMClientFactory;
 }
 
+/**
+ * Extracts visible assistant text from string or structured content arrays
+ * (e.g. Mistral reasoning models returning `thinking` and `text` parts).
+ */
+export function extractAssistantText(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+
+  if (Array.isArray(content)) {
+    return content
+      .map(part => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object") {
+          const record = part as Record<string, unknown>;
+          if (record.type === "thinking") return "";
+          if (
+            (record.type === "text" || record.type === undefined) &&
+            typeof record.text === "string"
+          ) {
+            return record.text;
+          }
+        }
+        return "";
+      })
+      .join("");
+  }
+
+  return "";
+}
+
 export class EngineService {
   private readonly clientFactory?: LLMClientFactory;
 
@@ -59,10 +90,11 @@ export class EngineService {
       this.buildRequestOptions(signal)
     );
 
-    const firstResult = agentResponse.choices[0]?.message?.content;
-    if (firstResult === null || firstResult === undefined) {
+    const rawFirstResult = agentResponse.choices?.[0]?.message?.content;
+    if (rawFirstResult === null || rawFirstResult === undefined) {
       throw new Error(`Agent '${selectedAgent.name}' returned an empty or invalid response`);
     }
+    const firstResult = extractAssistantText(rawFirstResult);
 
     if (selectedAgent.isCoordinator) {
       const plan = this.parseWorkflowPlan(firstResult);
@@ -111,18 +143,21 @@ export class EngineService {
         this.buildRequestOptions(signal)
       );
 
-      const firstResult = agentResponse.choices[0]?.message?.content;
-      if (firstResult === null || firstResult === undefined) {
+      const rawFirstResult = agentResponse.choices?.[0]?.message?.content;
+      if (rawFirstResult === null || rawFirstResult === undefined) {
         throw new Error(`Agent '${selectedAgent.name}' returned an empty or invalid response`);
       }
+      const firstResult = extractAssistantText(rawFirstResult);
 
       const plan = this.parseWorkflowPlan(firstResult);
       if (!plan) {
         // Fallback: if coordinator returned invalid plan, yield it as token
-        yield {
-          event: "token",
-          data: { text: firstResult }
-        };
+        if (firstResult.length > 0) {
+          yield {
+            event: "token",
+            data: { text: firstResult }
+          };
+        }
         return;
       }
 
@@ -183,8 +218,8 @@ export class EngineService {
             if (signal?.aborted) {
               return;
             }
-            const text = chunk.choices[0]?.delta?.content || "";
-            if (text) {
+            const text = extractAssistantText(chunk.choices?.[0]?.delta?.content);
+            if (text.length > 0) {
               yield {
                 event: "token",
                 data: { text }
@@ -202,10 +237,11 @@ export class EngineService {
             this.buildRequestOptions(signal)
           );
 
-          const stepOutput = stepResponse.choices[0]?.message?.content;
-          if (stepOutput === null || stepOutput === undefined) {
+          const rawStepOutput = stepResponse.choices?.[0]?.message?.content;
+          if (rawStepOutput === null || rawStepOutput === undefined) {
             throw new Error(`Agent '${stepAgent.name}' returned empty response at step ${i + 1}`);
           }
+          const stepOutput = extractAssistantText(rawStepOutput);
 
           lastOutput = stepOutput;
           currentContext[`step_${i + 1}_output`] = lastOutput;
@@ -238,8 +274,8 @@ export class EngineService {
         if (signal?.aborted) {
           return;
         }
-        const text = chunk.choices[0]?.delta?.content || "";
-        if (text) {
+        const text = extractAssistantText(chunk.choices?.[0]?.delta?.content);
+        if (text.length > 0) {
           yield {
             event: "token",
             data: { text }
@@ -293,10 +329,11 @@ export class EngineService {
         this.buildRequestOptions(signal)
       );
 
-      const stepOutput = stepResponse.choices[0]?.message?.content;
-      if (stepOutput === null || stepOutput === undefined) {
+      const rawStepOutput = stepResponse.choices?.[0]?.message?.content;
+      if (rawStepOutput === null || rawStepOutput === undefined) {
         throw new Error(`Agent '${stepAgent.name}' returned empty response at step ${i + 1}`);
       }
+      const stepOutput = extractAssistantText(rawStepOutput);
 
       lastOutput = stepOutput;
       currentContext[`step_${i + 1}_output`] = lastOutput;
@@ -429,11 +466,13 @@ export class EngineService {
     temperature?: number;
     max_tokens?: number;
     max_completion_tokens?: number;
+    response_format?: { type: "json_object" };
   } {
     const params: {
       temperature?: number;
       max_tokens?: number;
       max_completion_tokens?: number;
+      response_format?: { type: "json_object" };
     } = {};
 
     if (agent.temperature !== undefined) {
@@ -446,6 +485,10 @@ export class EngineService {
       } else {
         params.max_tokens = agent.maxTokens;
       }
+    }
+
+    if (agent.responseFormat === "json_object") {
+      params.response_format = { type: "json_object" };
     }
 
     return params;
@@ -528,7 +571,7 @@ export class EngineService {
           requestOptions
         );
 
-        const content = structuredResponse.choices[0]?.message?.content;
+        const content = extractAssistantText(structuredResponse.choices?.[0]?.message?.content);
         if (content) {
           return this.parseRoutingDecision(content, agentNames);
         }
@@ -558,7 +601,7 @@ export class EngineService {
         requestOptions
       );
 
-      const fallbackContent = fallbackResponse.choices[0]?.message?.content;
+      const fallbackContent = extractAssistantText(fallbackResponse.choices?.[0]?.message?.content);
       if (!fallbackContent) {
         throw new Error("Router LLM returned an empty response");
       }

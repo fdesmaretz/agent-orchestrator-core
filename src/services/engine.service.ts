@@ -467,12 +467,14 @@ export class EngineService {
     max_tokens?: number;
     max_completion_tokens?: number;
     response_format?: { type: "json_object" };
+    reasoning_effort?: "low" | "medium" | "high";
   } {
     const params: {
       temperature?: number;
       max_tokens?: number;
       max_completion_tokens?: number;
       response_format?: { type: "json_object" };
+      reasoning_effort?: "low" | "medium" | "high";
     } = {};
 
     if (agent.temperature !== undefined) {
@@ -489,6 +491,10 @@ export class EngineService {
 
     if (agent.responseFormat === "json_object") {
       params.response_format = { type: "json_object" };
+    }
+
+    if (agent.reasoningEffort !== undefined) {
+      params.reasoning_effort = agent.reasoningEffort;
     }
 
     return params;
